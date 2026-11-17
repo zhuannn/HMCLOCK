@@ -1,5 +1,6 @@
 
 #include "epd.h"
+#include "image_sequence.h"
 
 
 
@@ -373,18 +374,22 @@ int selflash(int otp_boot)
 		image_flag[0] = -1;
 		image_flag[1] = -1;
 		if(pbuf[ 0]==0x70 && pbuf[ 1]==0x51 && pbuf[ 2]==0xaa){
-			image_flag[0] = (signed char)pbuf[ 3];
+			image_flag[0] = pbuf[ 3];
 		}
 		if(pbuf[32]==0x70 && pbuf[33]==0x51 && pbuf[34]==0xaa){
-			image_flag[1] = (signed char)pbuf[35];
+			image_flag[1] = pbuf[35];
 		}
-		int active = (image_flag[0]>=image_flag[1]) ? 0 : 1;
+		printk("[IMG] boot header_versions: slot0=%08x slot1=%08x running=%08x\n",
+		       p32[7], p32[15], EPD_VERSION);
+		image_log_selection("boot", image_addr, image_flag);
+		int active = image_active_slot(image_flag[0], image_flag[1]);
+		if (active < 0) active = 0;
 		printk("Active image: %d  flag: %02x\n", active, image_flag[active]);
 		
 		if(EPD_VERSION != p32[active*8+7]){
 			// 当前运行的固件与flash中的固件不同
 			// 将当前固件写入非活动的image中
-			int new_flag = image_flag[active]+1;
+			int new_flag = image_next_id(image_flag[active]);
 			int new_id = active^1;
 			
 			// 擦除flash
@@ -413,6 +418,7 @@ int selflash(int otp_boot)
 				sf_wait();
 				addr += 256;
 			}
+			printk("[IMG] self-write complete: target=%d id=%d; restart to verify\n", new_id, new_flag);
 			printk("Firm update done.\n\n");
 		}
 
@@ -420,6 +426,20 @@ int selflash(int otp_boot)
 		// 从Flash启动。读Boot header。
 		sf_read(0, 16, pbuf);
 		printk("Boot Header: %08x %08x\n", *(u32*)(pbuf+0), *(u32*)(pbuf+4));
+		sf_read(0x38000, 16, pbuf);
+		if (pbuf[0] == 0x70 && pbuf[1] == 0x52) {
+			image_addr[0] = p32[1];
+			image_addr[1] = p32[2];
+			sf_read(image_addr[0], 32, pbuf);
+			sf_read(image_addr[1], 32, pbuf + 32);
+			image_flag[0] = (pbuf[0] == 0x70 && pbuf[1] == 0x51 && pbuf[2] == 0xaa) ? pbuf[3] : -1;
+			image_flag[1] = (pbuf[32] == 0x70 && pbuf[33] == 0x51 && pbuf[34] == 0xaa) ? pbuf[35] : -1;
+			printk("[IMG] boot header_versions: slot0=%08x slot1=%08x running=%08x\n",
+			       p32[7], p32[15], EPD_VERSION);
+			image_log_selection("boot", image_addr, image_flag);
+		} else {
+			printk("[IMG] boot: product header invalid; slot selection unavailable\n");
+		}
 	}
 
 	fspi_exit();
@@ -486,14 +506,18 @@ int ota_handle(u8 *buf)
 		image_flag[0] = -1;
 		image_flag[1] = -1;
 		if(pbuf[ 0]==0x70 && pbuf[ 1]==0x51 && pbuf[ 2]==0xaa){
-			image_flag[0] = (signed char)pbuf[ 3];
+			image_flag[0] = pbuf[ 3];
 		}
 		if(pbuf[32]==0x70 && pbuf[33]==0x51 && pbuf[34]==0xaa){
-			image_flag[1] = (signed char)pbuf[35];
+			image_flag[1] = pbuf[35];
 		}
-		int active = (image_flag[0]>=image_flag[1]) ? 0 : 1;
-		firm_flag = image_flag[active]+1;
+		image_log_selection("ota", image_addr, image_flag);
+		int active = image_active_slot(image_flag[0], image_flag[1]);
+		if (active < 0) active = 0;
+		firm_flag = image_next_id(image_flag[active]);
 		int new_id = active^1;
+		printk("[IMG] ota target=%d write_id=%d (0x%02x)\n",
+		       new_id, firm_flag, firm_flag);
 
 		firm_addr = image_addr[new_id];
 		// 擦除flash
@@ -525,6 +549,8 @@ int ota_handle(u8 *buf)
 		//printk("page_write: %08x  status:%04x\n", addr, status);
 		ota_state += 1;
 	}else if(buf[0]==0xa4){
+		printk("[IMG] ota finish: pages=%d target_addr=%08x id=%d; resetting\n",
+		       ota_state - 1, firm_addr, firm_flag);
 		ota_state = 0;
 		arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
 	}
