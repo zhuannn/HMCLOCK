@@ -67,6 +67,12 @@ int adcval;
 
 static uint8_t h24_format = 1; // 24小时制标志
 static int tempreture = 25;
+static uint8_t fast_refresh_minutes = 30;
+static uint8_t pending_fast_refresh_minutes;
+static uint8_t fast_refresh_elapsed;
+static uint8_t full_refresh_every = 2;
+static uint8_t pending_full_refresh_every;
+static uint8_t scheduled_refresh_count;
 
 static void get_holiday(void);
 
@@ -391,9 +397,8 @@ void date_inc(void)
 
 // 0: 状态不变
 // 1: 分钟改变
-// 2: 分钟改变10分钟
-// 3: 小时改变
-// 4: 天数改变
+// 2: 计划快速刷新
+// 3: 计划全局刷新
 
 int clock_update(int inc)
 {
@@ -406,8 +411,29 @@ int clock_update(int inc)
 
 	minute += 1;
 	retv = 1;
-	if((minute%10)==0)
-		retv = 2;
+	if((minute%10)==0) {
+        if (pending_fast_refresh_minutes) {
+            fast_refresh_minutes = pending_fast_refresh_minutes;
+            full_refresh_every = pending_full_refresh_every;
+            pending_fast_refresh_minutes = 0;
+            pending_full_refresh_every = 0;
+            fast_refresh_elapsed = 0;
+            scheduled_refresh_count = 0;
+            printk("Refresh schedule active: %d minutes, full every %d\n", fast_refresh_minutes, full_refresh_every);
+        } else {
+            fast_refresh_elapsed += 10;
+            if (fast_refresh_elapsed >= fast_refresh_minutes) {
+                fast_refresh_elapsed = 0;
+                scheduled_refresh_count++;
+                if (scheduled_refresh_count >= full_refresh_every) {
+                    scheduled_refresh_count = 0;
+                    retv = 3;
+                } else {
+                    retv = 2;
+                }
+            }
+        }
+    }
 
 	if(cal_minute>=0)
 		cal_minute += 1;
@@ -415,13 +441,11 @@ int clock_update(int inc)
 	if(minute>=60){
 		minute = 0;
 		hour += 1;
-		retv = 3;
 		if(hour>=24){
 			hour = 0;
 			date_inc();
 			ldate_inc();
 			get_holiday();
-			retv = 4;
 		}
 	}
 
@@ -444,6 +468,7 @@ void clock_set(uint8_t *buf)
 	get_holiday();
 
 	cal_minute = 0;
+	fast_refresh_elapsed = ((hour * 60 + minute) / 10 * 10) % fast_refresh_minutes;
 
 	app_clock_timer_restart();
 }
@@ -451,11 +476,11 @@ void clock_set(uint8_t *buf)
 
 void clock_push(void)
 {
-	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 11);
+	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 17);
 
 	req->conidx = app_env->conidx;
 	req->handle = SVC1_IDX_LONG_VALUE_VAL;
-	req->length = 13;
+	req->length = 17;
 	req->value[0] = year&0xff;
 	req->value[1] = year>>8;
 	req->value[2] = month;
@@ -469,6 +494,10 @@ void clock_push(void)
 	req->value[10]= (cal_minute>>24)&0xff;
 	req->value[11] = (clock_fixup_value&0xff);
 	req->value[12] = (clock_fixup_value>>8 )&0xff;
+	req->value[13] = fast_refresh_minutes;
+	req->value[14] = pending_fast_refresh_minutes;
+	req->value[15] = full_refresh_every;
+	req->value[16] = pending_full_refresh_every;
 	KE_MSG_SEND(req);
 }
 
@@ -917,7 +946,9 @@ void clock_draw(int flags)
 
     if (ota_state) return;
     if (epd_updating) {
-        pending_clock_flags = flags;
+        /* Keep a queued full refresh when later requests use a faster mode. */
+        if (pending_clock_flags < 0 || (flags & 3) < (pending_clock_flags & 3))
+            pending_clock_flags = flags;
         return;
     }
     epd_updating = 1;
@@ -1051,17 +1082,28 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 {
 	if(param->length == 0) return;
 	if(param->value[0]==0x91){
+        bool first_sync = !time_synced;
         if (param->length < 12 || !user_time_synced()) return;
 		// 设置时钟
 		clock_set((uint8_t*)param->value);
-		// 更新显示（带蓝牙图标，快速更新模式）
-		clock_draw(DRAW_BT|UPDATE_FAST);
+		// 首次对时从二维码切换到时钟时使用全刷。
+		clock_draw(DRAW_BT | (first_sync ? UPDATE_FULL : UPDATE_FAST));
 		// 打印当前时间信息
 		clock_print();
 	}else if(param->value[0]==0x90){
 		//修改24-12小时制
 		h24_format = !h24_format;
 		if (time_synced) clock_draw(DRAW_BT|UPDATE_FAST);
+	}else if(param->value[0]==0x93){
+        if ((param->length != 2 && param->length != 3) || param->value[1] < 10 ||
+            param->value[1] > 50 || param->value[1] % 10 != 0 ||
+            (param->length == 3 && param->value[2] == 0)) return;
+        pending_fast_refresh_minutes = param->value[1];
+        pending_full_refresh_every = param->length == 3 ? param->value[2] :
+            (pending_full_refresh_every ? pending_full_refresh_every : full_refresh_every);
+        printk("Refresh schedule pending: %d minutes, full every %d\n",
+               pending_fast_refresh_minutes, pending_full_refresh_every);
+        clock_push();
 	}else if(param->value[0]==0x92){
 		int diff_sec;
 		diff_sec  = param->value[1];

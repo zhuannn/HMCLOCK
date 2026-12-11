@@ -150,13 +150,31 @@
       </div>
       
       <details class="p-4 bg-gray-50 rounded-lg border border-gray-200">
-        <summary class="font-semibold text-gray-700 cursor-pointer"><i class="fa fa-wrench text-accent mr-2"></i>调试功能</summary>
+        <summary class="font-semibold text-gray-700 cursor-pointer"><i class="fa fa-wrench text-accent mr-2"></i>高级设置</summary>
         <div class="mt-4 space-y-3">
+        <label for="refresh-interval" class="block font-semibold text-gray-700">屏幕计划刷新</label>
+        <div class="flex flex-wrap items-center gap-3">
+          <select id="refresh-interval" disabled class="border border-gray-300 rounded-lg px-3 py-2 bg-white text-dark">
+            <option value="10">10 分钟</option>
+            <option value="20">20 分钟</option>
+            <option value="30" selected>30 分钟</option>
+            <option value="40">40 分钟</option>
+            <option value="50">50 分钟</option>
+          </select>
+          <label for="refresh-full-every" class="text-sm text-gray-700">每第</label>
+          <input id="refresh-full-every" type="number" min="1" max="255" step="1" value="2" required disabled class="w-20 border border-gray-300 rounded-lg px-3 py-2 bg-white text-dark">
+          <span class="text-sm text-gray-700">次使用全局刷新</span>
+          <button id="refresh-interval-button" disabled class="bg-primary text-white px-4 py-2 rounded-lg font-medium disabled:opacity-50">发送设置</button>
+          <button id="refresh-status-button" disabled class="border border-gray-300 px-4 py-2 rounded-lg font-medium disabled:opacity-50">读取设置</button>
+        </div>
+        <p id="refresh-status" class="text-sm text-gray-600">连接设备后读取设置。新设置在下一个整 10 分钟边界生效，设备重启后恢复默认设置。</p>
+        <div class="border-t border-gray-200 pt-4 space-y-3">
           <label for="debug-datetime" class="block text-sm text-gray-600">选择要同步的指定日期和时间（暂仅支持2020-2051年）</label>
           <div class="flex flex-wrap items-center gap-3">
             <input id="debug-datetime" type="datetime-local" step="1" required class="border border-gray-300 rounded-lg px-3 py-2 bg-white text-dark">
             <button id="debug-setime-button" class="bg-accent text-white px-4 py-2 rounded-lg font-medium opacity-50 cursor-not-allowed" disabled>同步指定时间</button>
           </div>
+        </div>
         </div>
       </details>
 
@@ -276,6 +294,64 @@
     var longValue = null;
     var deviceTimeInterval = null; // 设备时间更新定时器
     var deviceTimeBase = null;     // 设备时间基准值
+    var refreshSettingsSupported = false;
+
+    function showRefreshSettings(value) {
+      const select = document.getElementById('refresh-interval');
+      const status = document.getElementById('refresh-status');
+      refreshSettingsSupported = value.byteLength >= 17 &&
+        [10, 20, 30, 40, 50].includes(value.getUint8(13)) && value.getUint8(15) >= 1;
+      select.disabled = !refreshSettingsSupported;
+      document.getElementById('refresh-full-every').disabled = !refreshSettingsSupported;
+      document.getElementById('refresh-interval-button').disabled = !refreshSettingsSupported;
+      document.getElementById('refresh-status-button').disabled = !refreshSettingsSupported;
+      if (!refreshSettingsSupported) {
+        status.textContent = '设备未返回刷新设置，请确认已更新支持该功能的固件。';
+        return;
+      }
+      const active = value.getUint8(13);
+      const pending = value.getUint8(14);
+      const activeFull = value.getUint8(15);
+      const pendingFull = value.getUint8(16);
+      select.value = String(pending || active);
+      document.getElementById('refresh-full-every').value = String(pending ? pendingFull : activeFull);
+      status.textContent = pending
+        ? `当前每 ${active} 分钟计划刷新，第 ${activeFull} 次全刷；待生效：每 ${pending} 分钟，第 ${pendingFull} 次全刷。`
+        : `当前每 ${active} 分钟计划刷新，第 ${activeFull} 次全刷。新设置在下一个整 10 分钟边界生效，设备重启后恢复默认。`;
+    }
+
+    async function readRefreshSettings() {
+      try {
+        if (!connected || !longValue) throw new Error('设备已断开连接');
+        const value = await longValue.readValue();
+        if (value.byteLength < 17) throw new Error('设备状态尚未更新，请稍后重试');
+        showRefreshSettings(value);
+      } catch (error) {
+        console.log('读取刷新设置失败:', error);
+      }
+    }
+
+    async function setRefreshInterval() {
+      const button = document.getElementById('refresh-interval-button');
+      const interval = Number(document.getElementById('refresh-interval').value);
+      const fullInput = document.getElementById('refresh-full-every');
+      const fullEvery = Number(fullInput.value);
+      if (!fullInput.checkValidity() || !Number.isInteger(fullEvery) || fullEvery < 1 || fullEvery > 255) {
+        fullInput.reportValidity();
+        return;
+      }
+      if (!connected || !longValue || !refreshSettingsSupported || ![10, 20, 30, 40, 50].includes(interval)) return;
+      button.disabled = true;
+      try {
+        await longValue.writeValue(new Uint8Array([0x93, interval, fullEvery]));
+        document.getElementById('refresh-status').textContent = `已发送：每 ${interval} 分钟计划刷新，第 ${fullEvery} 次全刷；下一个整 10 分钟边界生效，可读取设置核对。`;
+        console.log('已发送刷新设置:', interval, '分钟，第', fullEvery, '次全刷');
+      } catch (error) {
+        console.log('发送刷新设置失败:', error);
+      } finally {
+        button.disabled = !connected || !refreshSettingsSupported;
+      }
+    }
     
     // 格式化时间显示
     function formatTime(year, month, mday, hour, min, sec) {
@@ -374,6 +450,7 @@
         );
 
         connected = true;
+        showRefreshSettings(cur_time);
         document.getElementById('setime-button').disabled = false;
         document.getElementById('debug-setime-button').disabled = false;
         document.getElementById('debug-setime-button').classList.remove('opacity-50', 'cursor-not-allowed');
@@ -688,6 +765,13 @@
     function onDisconnect() {
       device = null;
       connected = false;
+      longValue = null;
+      refreshSettingsSupported = false;
+      document.getElementById('refresh-interval').disabled = true;
+      document.getElementById('refresh-full-every').disabled = true;
+      document.getElementById('refresh-interval-button').disabled = true;
+      document.getElementById('refresh-status-button').disabled = true;
+      document.getElementById('refresh-status').textContent = '连接设备后读取设置。新设置在下一个整 10 分钟边界生效，设备重启后恢复默认设置。';
       document.getElementById('debug-setime-button').disabled = true;
       document.getElementById('debug-setime-button').classList.add('opacity-50', 'cursor-not-allowed');
       
@@ -709,6 +793,8 @@
     document.getElementById('upfirm-button').addEventListener('click', onUpdate);
     document.getElementById('send90-button').addEventListener('click', onSend90);
     document.getElementById('calibration-button').addEventListener('click', onCalibration);
+    document.getElementById('refresh-interval-button').addEventListener('click', setRefreshInterval);
+    document.getElementById('refresh-status-button').addEventListener('click', readRefreshSettings);
   </script>
 </body>
 </html>
