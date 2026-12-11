@@ -139,12 +139,12 @@ void draw_qr_code(
 
 #include "sfont.h"
 #include "sfont16.h"
-#include "font50.h"
+#include "font54.h"
 #include "font66.h"
 
-const u8 *font_list[6] = {
+const u8 *font_list[] = {
 	sfont,
-	F_DSEG7_50,
+	F_DSEG7_54,
 	sfont16,
 	F_DSEG7_66,
 };
