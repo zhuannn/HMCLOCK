@@ -73,7 +73,7 @@ static int first_update_seconds = 0;           // 第一次触发时需要更新
 // EPD版本信息（volatile确保不被优化，用于版本检测）
 const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
 
-extern int year,month; // 当前时间变量
+extern int year,month,date,minute; // 当前时间变量
 extern int second; // 当前秒数，用于计算到整分钟的剩余时间
 
 #if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
@@ -341,6 +341,7 @@ static void app_clock_timer_cb(void)
 	// 确定屏幕更新标志（根据时钟状态）
 	int flags = UPDATE_FLY; // 默认快速更新
 	// 更新时钟并打印
+	int previous_date = date;
 	int stat = clock_update(update_seconds);
 	clock_print();
 
@@ -348,6 +349,20 @@ static void app_clock_timer_cb(void)
 	if(app_connection_idx!=-1){
 		clock_push();
 	}
+
+    if (calendar_mode) {
+        if (stat > 0 && minute == 0) {
+            adc1_update();
+            if (adcval < 1360) {
+                LB_draw();
+                app_easy_timer_cancel(app_clock_timer_used);
+                return;
+            }
+            calendar_request_temperature();
+            clock_draw(previous_date != date ? UPDATE_FULL : UPDATE_FLY);
+        }
+        return;
+    }
 	
     // 如果是快速更新，更新ADC数据,若电量不足则不继续执行任务
 	if(flags==4){

@@ -71,6 +71,13 @@ static uint8_t fast_refresh_minutes = 30;
 static uint8_t pending_fast_refresh_minutes;
 static uint8_t fast_refresh_elapsed;
 static uint8_t full_refresh_every = 2;
+int calendar_mode = 0;
+static int calendar_temperature_pending;
+
+void calendar_request_temperature(void)
+{
+    calendar_temperature_pending = 1;
+}
 static uint8_t pending_full_refresh_every;
 static uint8_t scheduled_refresh_count;
 
@@ -476,11 +483,11 @@ void clock_set(uint8_t *buf)
 
 void clock_push(void)
 {
-	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 17);
+	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 18);
 
 	req->conidx = app_env->conidx;
 	req->handle = SVC1_IDX_LONG_VALUE_VAL;
-	req->length = 17;
+	req->length = 18;
 	req->value[0] = year&0xff;
 	req->value[1] = year>>8;
 	req->value[2] = month;
@@ -498,6 +505,7 @@ void clock_push(void)
 	req->value[14] = pending_fast_refresh_minutes;
 	req->value[15] = full_refresh_every;
 	req->value[16] = pending_full_refresh_every;
+	req->value[17] = calendar_mode;
 	KE_MSG_SEND(req);
 }
 
@@ -820,8 +828,15 @@ static void epd_wait_timer(void)
     }else{
         // 屏幕更新完成
         epd_wait_hnd = EASY_TIMER_INVALID_TIMER;
-		// 读取温度值
-		tempreture = epd_temp();
+		// 日历模式仅在请求采样时读取，其他屏幕更新不增加采样频率。
+		if (!calendar_mode || calendar_temperature_pending) {
+            int previous_temperature = tempreture;
+			tempreture = epd_temp();
+            if (calendar_mode && calendar_temperature_pending &&
+                previous_temperature != tempreture && pending_clock_flags < 0)
+                pending_clock_flags = UPDATE_FLY;
+            calendar_temperature_pending = 0;
+        }
         // 发送深度睡眠命令
         epd_cmd1(0x10, 0x01);
         // 关闭电源
@@ -939,12 +954,127 @@ void LB_draw()
  * - 农历日期
  * - 节气和节日信息
  */
+static void calendar_draw_content(int flags)
+{
+    LAYOUT *lt = &layouts[current_layout];
+    /* 日历布局坐标均为逻辑屏幕像素；以左上角为 (0, 0)，x 向右、y 向下。
+     * 此函数是日历界面布局的调整入口：70 控制月历占屏幕宽度的百分比，
+     * column 是每个星期列的宽度，right 是右侧信息区的起始 x 坐标。 */
+    int grid_width = (lt->xres * 70) / 100;
+    int column = grid_width / 7;
+    int right = column * 7 + 2;
+    int panel_width = lt->xres - right;
+    int first_weekday = (wday - date % 7 + 7) % 7;
+    int days = get_month_day(month);
+    int weeks = (first_weekday + days + 6) / 7;
+    int day;
+    char buf[64];
+    char lunar[64];
+    const char *p;
+    int line, count, k, lunar_chars, lunar_lines, lunar_y;
+
+    select_font(0);
+    for (day = 0; day < 7; ++day) {
+        /* 星期表头黑底 y=0..16，白字起始 y=0；水平位置按列居中。 */
+        draw_box(day * column, 0, (day + 1) * column - 2, 16, BLACK);
+        draw_text(day * column + (column - 14) / 2, 0, wday_str[day], WHITE);
+    }
+    /* 竖线 x=right-2，顶部 y=18；月历日期也从 y=18 开始。 */
+    draw_vline(right - 2, 18, lt->yres - 1, BLACK);
+    select_font(0);
+    for (day = 1; day <= days; ++day) {
+        int slot = first_weekday + day - 1;
+        int x = (slot % 7) * column;
+        int row = slot / 7;
+        /* 根据实际周数均分 y=18 到屏幕底部的空间。 */
+        int y = 18 + row * (lt->yres - 18) / weeks;
+        int next_y = 18 + (row + 1) * (lt->yres - 18) / weeks;
+        int row_height = next_y - y;
+        sprintf(buf, "%d", day);
+        if (day == date + 1)
+            draw_box(x, y, x + column - 2, next_y - 1, BLACK);
+        draw_text(x + (column - text_width(buf)) / 2,
+                  y + (row_height - 14) / 2, buf,
+                  day == date + 1 ? WHITE : BLACK);
+    }
+
+    select_font(0);
+    /* 右上角：蓝牙开启显示 BT，否则显示温度，坐标 (right,1)；电池 (屏宽-19,9)。 */
+    if (flags & DRAW_BT)
+        strcpy(buf, "BT");
+    else
+        sprintf(buf, "%d°C", tempreture);
+    draw_text(right + 6, 1, buf, BLACK);
+    draw_batt(lt->xres - 19, 9);
+
+    select_font(4);
+    sprintf(buf, "%d", date + 1);
+    /* 大日期按实际字形边界居中，第二位左移 4 像素；y=21。 */
+    {
+        int adv1, left1, width1, adv2, left2, width2;
+        if (fb_font_metrics(buf[0], &adv1, &left1, &width1)) {
+            int ink_left = left1;
+            int ink_right = left1 + width1;
+            int second_offset = adv1 - 4; /* 调整此处的 4 可改变两位数字间距。 */
+            int x;
+            if (buf[1] && fb_font_metrics(buf[1], &adv2, &left2, &width2)) {
+                int second_left = second_offset + left2;
+                if (second_left < ink_left) ink_left = second_left;
+                if (second_left + width2 > ink_right) ink_right = second_left + width2;
+            }
+            x = right + (panel_width - (ink_right - ink_left)) / 2 - ink_left;
+            fb_draw_font(x, 21, buf[0], BLACK);
+            if (buf[1]) fb_draw_font(x + second_offset, 21, buf[1], BLACK);
+        }
+    }
+    select_font(0);
+    if (holiday_str) {
+        strncpy(lunar, holiday_str, sizeof(lunar) - 1);
+        lunar[sizeof(lunar) - 1] = 0;
+    } else {
+        ldate_str(lunar);
+        if (l_month & 0x80) {
+            /* 日历模式省略闰月中的“月”，例如“闰二月初一”变为“闰二初一”。 */
+            char *month_word = strstr(lunar, "月");
+            if (month_word)
+                memmove(month_word, month_word + strlen("月"),
+                        strlen(month_word + strlen("月")) + 1);
+        }
+    }
+    lunar_chars = 0;
+    for (p = lunar; *p; ++p)
+        if (((unsigned char)*p & 0xc0) != 0x80) ++lunar_chars;
+    lunar_lines = lunar_chars > panel_width / 14 ? 2 : 1;
+    /* Keep two-line lunar dates inside the bottom edge of small screens. */
+    /* 农历/节日 y=83，长文本在小屏幕折行时从 y=75 开始，行距 14。 */
+    lunar_y = lunar_lines == 2 && lt->yres < 108 ? 75 : 83;
+    sprintf(buf, "%04d-%02d", year, month + 1);
+    /* 年月水平居中，通常 y=66；小屏幕上长文本折行时保留 y=62。 */
+    draw_text(right + (panel_width - text_width(buf)) / 2,
+              lunar_y == 75 ? 62 : 66, buf, BLACK);
+    /* Existing Chinese font: wrap long lunar dates within the right panel. */
+    p = lunar;
+    for (line = 0; line < 2 && *p; ++line) {
+        k = 0;
+        count = 0;
+        while (*p && count < panel_width / 14 && k < (int)sizeof(buf) - 4) {
+            int bytes = ((unsigned char)*p < 0x80) ? 1 : 3;
+            while (bytes-- && *p) buf[k++] = *p++;
+            ++count;
+        }
+        buf[k] = 0;
+        draw_text(right + (panel_width - count * 14) / 2, lunar_y + line * 14, buf, BLACK);
+    }
+}
+
 void clock_draw(int flags)
 {
 	char tbuf[64];
 	LAYOUT *lt = &layouts[current_layout];
 
     if (ota_state) return;
+    if (calendar_mode && (flags & 3) != UPDATE_FULL)
+        flags = (flags & ~3) | UPDATE_FLY;
     if (epd_updating) {
         /* Keep a queued full refresh when later requests use a faster mode. */
         if (pending_clock_flags < 0 || (flags & 3) < (pending_clock_flags & 3))
@@ -965,6 +1095,11 @@ void clock_draw(int flags)
 
 	memset(fb_bw, 0xff, scr_h*line_bytes);
 	memset(fb_rr, 0x00, scr_h*line_bytes);
+
+    if (calendar_mode) {
+        calendar_draw_content(flags);
+        goto update_screen;
+    }
 
 	// 显示电池电量
 	draw_batt(lt->x[2], lt->y[2]);
@@ -1031,6 +1166,7 @@ void clock_draw(int flags)
 	sprintf(tbuf, "%d°C", tempreture);
 	draw_text(lt->x[6], lt->y[6], tbuf, BLACK);
 
+update_screen:
 	// 墨水屏更新显示
 	epd_init();
 	epd_screen_update();
@@ -1086,14 +1222,23 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
         if (param->length < 12 || !user_time_synced()) return;
 		// 设置时钟
 		clock_set((uint8_t*)param->value);
+		if (calendar_mode) calendar_request_temperature();
 		// 首次对时从二维码切换到时钟时使用全刷。
-		clock_draw(DRAW_BT | (first_sync ? UPDATE_FULL : UPDATE_FAST));
+		clock_draw(DRAW_BT | ((first_sync || calendar_mode) ? UPDATE_FULL : UPDATE_FAST));
 		// 打印当前时间信息
 		clock_print();
 	}else if(param->value[0]==0x90){
 		//修改24-12小时制
 		h24_format = !h24_format;
 		if (time_synced) clock_draw(DRAW_BT|UPDATE_FAST);
+	}else if(param->value[0]==0x94){
+        if (param->length != 2 || param->value[1] > 1) return;
+        if (calendar_mode != param->value[1]) {
+            calendar_mode = param->value[1];
+            if (calendar_mode && time_synced) calendar_request_temperature();
+            if (time_synced) clock_draw(UPDATE_FULL);
+        }
+        clock_push();
 	}else if(param->value[0]==0x93){
         if ((param->length != 2 && param->length != 3) || param->value[1] < 10 ||
             param->value[1] > 50 || param->value[1] % 10 != 0 ||

@@ -80,6 +80,8 @@ enum
 
 int adc1_update(void);
 int clock_update(int inc);
+extern int calendar_mode;
+void calendar_request_temperature(void);
 void clock_print(void);
 void clock_set(uint8_t *buf);
 void clock_push(void);

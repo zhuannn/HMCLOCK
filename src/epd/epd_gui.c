@@ -42,7 +42,11 @@ void draw_pixel(int x, int y, int color)
 	int byte_pos = ny*line_bytes+(nx>>3);
 	int bit_mask = 0x80>>(nx&7);
 
-	if(color!=WHITE){
+	if(color==WHITE){
+		fb_bw[byte_pos] |= bit_mask;
+		if(scr_mode&EPD_BWR)
+			fb_rr[byte_pos] &= ~bit_mask;
+	}else{
 		fb_bw[byte_pos] &= ~bit_mask;
 	}
 	if(scr_mode&EPD_BWR && color==RED){
@@ -139,6 +143,7 @@ void draw_qr_code(
 
 #include "sfont.h"
 #include "sfont16.h"
+#include "font40.h"
 #include "font54.h"
 #include "font66.h"
 
@@ -147,6 +152,7 @@ const u8 *font_list[] = {
 	F_DSEG7_54,
 	sfont16,
 	F_DSEG7_66,
+	F_DSEG7_40,
 };
 
 const u8 *current_font = (u8*)sfont;
@@ -172,6 +178,16 @@ static const u8 *find_font(const u8 *font, int ucs)
 	}
 
 	return NULL;
+}
+
+int fb_font_metrics(int ucs, int *advance, int *left, int *width)
+{
+	const u8 *glyph = find_font(current_font, ucs);
+	if (!glyph) return 0;
+	*advance = glyph[0];
+	*left = (signed char)glyph[3];
+	*width = glyph[1];
+	return 1;
 }
 
 

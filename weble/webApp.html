@@ -149,6 +149,17 @@
         </div>
       </div>
       
+      <div class="p-4 bg-gray-50 rounded-lg border border-gray-200">
+        <label for="display-mode" class="block font-semibold text-gray-700 mb-2">显示模式</label>
+        <div class="flex flex-wrap items-center gap-3">
+          <select id="display-mode" disabled class="border border-gray-300 rounded-lg px-3 py-2 bg-white text-dark">
+            <option value="0">时钟模式</option>
+            <option value="1">日历模式</option>
+          </select>
+          <button id="display-mode-button" disabled class="bg-primary text-white px-4 py-2 rounded-lg font-medium disabled:opacity-50">切换模式</button>
+        </div>
+        <p id="display-mode-status" class="text-sm text-gray-600 mt-2">连接设备后读取模式。日历模式每小时采集温度和电量，日期变化时全刷。</p>
+      </div>
       <details class="p-4 bg-gray-50 rounded-lg border border-gray-200">
         <summary class="font-semibold text-gray-700 cursor-pointer"><i class="fa fa-wrench text-accent mr-2"></i>高级设置</summary>
         <div class="mt-4 space-y-3">
@@ -295,6 +306,41 @@
     var deviceTimeInterval = null; // 设备时间更新定时器
     var deviceTimeBase = null;     // 设备时间基准值
     var refreshSettingsSupported = false;
+    var displayModeSupported = false;
+
+    function showDisplayMode(value) {
+      displayModeSupported = value.byteLength >= 18 && value.getUint8(17) <= 1;
+      document.getElementById('display-mode').disabled = !displayModeSupported;
+      document.getElementById('display-mode-button').disabled = !displayModeSupported;
+      const status = document.getElementById('display-mode-status');
+      if (!displayModeSupported) {
+        status.textContent = '设备未返回显示模式，请确认固件支持此功能。';
+        return;
+      }
+      const mode = value.getUint8(17);
+      document.getElementById('display-mode').value = String(mode);
+      status.textContent = mode ? '当前为日历模式：每小时采集温度和电量，日期变化时全刷。' : '当前为时钟模式。日历模式每小时采集温度和电量。';
+    }
+
+    async function setDisplayMode() {
+      if (!connected || !longValue || !displayModeSupported) return;
+      const button = document.getElementById('display-mode-button');
+      const status = document.getElementById('display-mode-status');
+      const mode = Number(document.getElementById('display-mode').value);
+      button.disabled = true;
+      try {
+        await longValue.writeValue(new Uint8Array([0x94, mode]));
+        const value = await longValue.readValue();
+        showDisplayMode(value);
+        if (!displayModeSupported || value.getUint8(17) !== mode)
+          status.textContent = '已发送切换命令，但尚未读到新模式，请稍后重新连接核对。';
+      } catch (error) {
+        status.textContent = '切换模式失败，请检查连接后重试。';
+        console.log('切换显示模式失败:', error);
+      } finally {
+        button.disabled = !connected || !displayModeSupported;
+      }
+    }
 
     function showRefreshSettings(value) {
       const select = document.getElementById('refresh-interval');
@@ -326,6 +372,7 @@
         const value = await longValue.readValue();
         if (value.byteLength < 17) throw new Error('设备状态尚未更新，请稍后重试');
         showRefreshSettings(value);
+        showDisplayMode(value);
       } catch (error) {
         console.log('读取刷新设置失败:', error);
       }
@@ -451,6 +498,7 @@
 
         connected = true;
         showRefreshSettings(cur_time);
+        showDisplayMode(cur_time);
         document.getElementById('setime-button').disabled = false;
         document.getElementById('debug-setime-button').disabled = false;
         document.getElementById('debug-setime-button').classList.remove('opacity-50', 'cursor-not-allowed');
@@ -767,6 +815,10 @@
       connected = false;
       longValue = null;
       refreshSettingsSupported = false;
+      displayModeSupported = false;
+      document.getElementById('display-mode').disabled = true;
+      document.getElementById('display-mode-button').disabled = true;
+      document.getElementById('display-mode-status').textContent = '连接设备后读取模式。日历模式每小时采集温度和电量，日期变化时全刷。';
       document.getElementById('refresh-interval').disabled = true;
       document.getElementById('refresh-full-every').disabled = true;
       document.getElementById('refresh-interval-button').disabled = true;
@@ -795,6 +847,7 @@
     document.getElementById('calibration-button').addEventListener('click', onCalibration);
     document.getElementById('refresh-interval-button').addEventListener('click', setRefreshInterval);
     document.getElementById('refresh-status-button').addEventListener('click', readRefreshSettings);
+    document.getElementById('display-mode-button').addEventListener('click', setDisplayMode);
   </script>
 </body>
 </html>
