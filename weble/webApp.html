@@ -149,6 +149,17 @@
         </div>
       </div>
       
+      <details class="p-4 bg-gray-50 rounded-lg border border-gray-200">
+        <summary class="font-semibold text-gray-700 cursor-pointer"><i class="fa fa-wrench text-accent mr-2"></i>调试功能</summary>
+        <div class="mt-4 space-y-3">
+          <label for="debug-datetime" class="block text-sm text-gray-600">选择要同步的指定日期和时间（暂仅支持2020-2051年）</label>
+          <div class="flex flex-wrap items-center gap-3">
+            <input id="debug-datetime" type="datetime-local" step="1" required class="border border-gray-300 rounded-lg px-3 py-2 bg-white text-dark">
+            <button id="debug-setime-button" class="bg-accent text-white px-4 py-2 rounded-lg font-medium opacity-50 cursor-not-allowed" disabled>同步指定时间</button>
+          </div>
+        </div>
+      </details>
+
       <!-- 进度条区域 -->
       <div id="progress-container" class="hidden">
         <p class="text-sm font-medium text-gray-600 mb-1">固件升级进度</p>
@@ -364,6 +375,8 @@
 
         connected = true;
         document.getElementById('setime-button').disabled = false;
+        document.getElementById('debug-setime-button').disabled = false;
+        document.getElementById('debug-setime-button').classList.remove('opacity-50', 'cursor-not-allowed');
         document.getElementById('upfirm-button').disabled = false;
         document.getElementById('send90-button').disabled = false;
         document.getElementById('calibration-button').disabled = false;
@@ -380,56 +393,72 @@
       }
     }
 
-    // 对时功能
+    // 按设备协议编码公历、星期和农历，并写入设备
+    async function writeTime(now) {
+      const year = now.getFullYear(), month = now.getMonth(), mday = now.getDate(),
+            wday = now.getDay(), hour = now.getHours(), minute = now.getMinutes(), second = now.getSeconds();
+      const parts = new Intl.DateTimeFormat('en-u-ca-chinese', {
+        year: 'numeric', month: 'numeric', day: 'numeric'
+      }).formatToParts(now);
+      const lunarYear = Number(parts.find(part => part.type === 'relatedYear')?.value);
+      const lunarMonthText = parts.find(part => part.type === 'month')?.value || '';
+      const lunarMonth = parseInt(lunarMonthText, 10);
+      const lunarDay = Number(parts.find(part => part.type === 'day')?.value);
+      if (!Number.isInteger(lunarYear) || lunarYear < 2020 || lunarYear > 2051 ||
+          !Number.isInteger(lunarMonth) || lunarMonth < 1 || lunarMonth > 12 ||
+          !Number.isInteger(lunarDay) || lunarDay < 1 || lunarDay > 30) {
+        throw new Error('无法计算农历，或日期超出设备支持的农历 2020 至 2051 年范围');
+      }
+      const encodedMonth = lunarMonth - 1 + (lunarMonthText.endsWith('bis') ? 128 : 0);
+      console.log('农历年:', lunarYear, '月:', lunarMonthText, '日:', lunarDay);
+      const buf = new Uint8Array([0x91, year % 256, Math.floor(year / 256), month, mday,
+        hour, minute, second, wday, lunarYear - 2020, encodedMonth, lunarDay]);
+      await longValue.writeValue(buf);
+      if (!connected) return;
+      deviceTimeBase = { year, month, mday, hour, minute, second, timestamp: new Date() };
+      updateDeviceTime();
+      console.log('同步时间成功:', formatTime(year, month, mday, hour, minute, second));
+    }
+
     async function onSetTime() {
-      const setimeButton = document.getElementById('setime-button');
-      setimeButton.disabled = true;
-      setimeButton.innerHTML = '<i class="fa fa-spinner fa-spin"></i> 同步中...';
-      
+      const button = document.getElementById('setime-button');
+      button.disabled = true;
+      button.innerHTML = '<i class="fa fa-spinner fa-spin"></i> 同步中...';
       try {
-        // 等待整秒时间
-        while(true){
-          const tm_ms = Date.now();
-          if((tm_ms%1000)==0)
-            break;
-		}
-
-        let now = new Date();
-        let year = now.getFullYear(),
-            month = now.getMonth(),
-            mday = now.getDate(),
-            wday = now.getDay(),
-            hour = now.getHours(),
-            minute = now.getMinutes(),
-            second = now.getSeconds();
-
-        let locale_str = now.toLocaleDateString('zh-CN-u-ca-chinese',{month:'numeric',day:'numeric'});
-        let l_month = locale_str.startsWith('闰') ? 128 : 0;
-        if (l_month) locale_str = locale_str.slice(1);
-        let [l_month_num, l_day] = locale_str.split('-').map(Number);
-        l_month += l_month_num;
-        let l_year = parseInt(now.toLocaleDateString('zh-CN-u-ca-chinese',{year:'numeric'}));
-        console.log('农历年:', l_year, '月:', l_month, '日:', l_day);
-
-        let buf = new Uint8Array(12);
-        buf.set([0x91, year % 256, Math.floor(year / 256), month, mday, hour, minute, second, wday, l_year - 2020, l_month - 1, l_day]);
-        await longValue.writeValue(buf);
-
-        // 更新设备时间基准值
-        deviceTimeBase = {
-          year, month: month, mday, hour, minute, second,
-          timestamp: new Date()
-        };
-        
-        // 立即更新设备时间显示
-        updateDeviceTime();
-        
-        console.log('同步时间成功!');
+        await new Promise(resolve => setTimeout(resolve, 1000 - Date.now() % 1000));
+        if (!connected) throw new Error('设备已断开连接');
+        await writeTime(new Date());
       } catch (error) {
         console.log('同步时间失败:', error);
       } finally {
-        setimeButton.innerHTML = '<i class="fa fa-clock-o"></i> 同步时间';
-        setimeButton.disabled = false;
+        button.innerHTML = '<i class="fa fa-clock-o"></i> 同步时间';
+        button.disabled = !connected;
+      }
+    }
+
+    async function onDebugSetTime() {
+      const input = document.getElementById('debug-datetime');
+      const button = document.getElementById('debug-setime-button');
+      if (!input.value || !input.checkValidity()) {
+        input.reportValidity();
+        console.log('请选择有效的日期和时间');
+        return;
+      }
+      const selected = new Date(input.value);
+      if (Number.isNaN(selected.getTime())) {
+        console.log('请选择有效的日期和时间');
+        return;
+      }
+      button.disabled = true;
+      button.textContent = '同步中...';
+      try {
+        if (!connected) throw new Error('设备已断开连接');
+        await writeTime(selected);
+      } catch (error) {
+        console.log('同步指定时间失败:', error);
+      } finally {
+        button.textContent = '同步指定时间';
+        button.disabled = !connected;
       }
     }
 
@@ -659,6 +688,8 @@
     function onDisconnect() {
       device = null;
       connected = false;
+      document.getElementById('debug-setime-button').disabled = true;
+      document.getElementById('debug-setime-button').classList.add('opacity-50', 'cursor-not-allowed');
       
       document.getElementById('device_name').textContent = "未连接";
       document.getElementById('current_voltage').textContent = "--.- V";
@@ -674,6 +705,7 @@
     // 事件绑定
     document.getElementById('connect-button').addEventListener('click', onClick);
     document.getElementById('setime-button').addEventListener('click', onSetTime);
+    document.getElementById('debug-setime-button').addEventListener('click', onDebugSetTime);
     document.getElementById('upfirm-button').addEventListener('click', onUpdate);
     document.getElementById('send90-button').addEventListener('click', onSend90);
     document.getElementById('calibration-button').addEventListener('click', onCalibration);
