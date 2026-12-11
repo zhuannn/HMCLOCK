@@ -95,6 +95,11 @@ static void button_message_cb(void)
     app_easy_wakeup_set(button_message_cb);
     SetWord16(POR_TIMER_REG, POR_TIMER_REG_RESET);
     printk("P2_5 button pressed\n");
+    if (time_synced && !adv_state && app_connection_idx == -1) {
+        user_app_adv_start();
+        if (adv_state)
+            clock_draw(DRAW_BT | UPDATE_FAST);
+    }
 }
 
 static void button_irq_cb(void)
@@ -314,7 +319,7 @@ extern int adcval;  // ADC电压值变量
 /**
  ****************************************************************************************
  * @brief 应用时钟定时器回调函数
- *        定时更新时钟、推送时钟数据、处理屏幕显示，并根据需要重启广播
+ *        定时更新时钟、推送时钟数据和处理屏幕显示
  ****************************************************************************************
  */
 static void app_clock_timer_cb(void)
@@ -358,18 +363,13 @@ static void app_clock_timer_cb(void)
 	}
 
 	if(stat>=3){
-		flags = DRAW_BT | UPDATE_FULL; // 需要蓝牙图标+全量更新
+		flags = UPDATE_FULL;
 	}else if(stat>=2){
-		flags = DRAW_BT | UPDATE_FAST; // 需要蓝牙图标+快速更新
-	}
-
-	// 如果需要显示蓝牙图标，启动广播
-	if(flags&DRAW_BT){
-		user_app_adv_start();
+		flags = UPDATE_FAST;
 	}
 
 	// 根据状态或标志更新屏幕显示
-	if(stat>0 || flags&DRAW_BT){
+	if(stat>0){
 		clock_draw(flags);
 	}
 }
@@ -608,7 +608,7 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
 
     if (sync_timed_out) {
         sync_timeout_try_sleep();
-    } else if (!time_synced || param->reason != CO_ERROR_REMOTE_USER_TERM_CON) {
+    } else if (!time_synced) {
         user_app_adv_start();
     } else {
         clock_draw(UPDATE_FLY);

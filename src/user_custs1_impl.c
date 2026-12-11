@@ -922,6 +922,12 @@ void clock_draw(int flags)
     }
     epd_updating = 1;
 
+    /* Resolve the icon at draw time, including for queued screen updates. */
+    if (time_synced && (adv_state || app_connection_idx != -1))
+        flags |= DRAW_BT;
+    else
+        flags &= ~DRAW_BT;
+
 	epd_hw_open();
 
 	epd_update_mode(flags&3);

@@ -103,6 +103,7 @@ void app_clock_timer_restart(void);
 int user_time_synced(void);
 void sync_timeout_display_complete(void);
 extern int time_synced;
+extern int app_connection_idx;
 
 void clock_fixup_set(int diff_sec, int minutes);
 
