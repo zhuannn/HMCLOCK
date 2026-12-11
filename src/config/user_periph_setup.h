@@ -75,6 +75,14 @@
 #define UART2_TX_FIFO_LEVEL         UART_TX_FIFO_LEVEL_0
 #define UART2_RX_FIFO_LEVEL         UART_RX_FIFO_LEVEL_0
 
+/* Set to 0 to disable the P2_5 button and its sleep wakeup controller. */
+#define USER_BUTTON_WAKEUP_ENABLE  1
+
+#if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
+#define USER_BUTTON_PORT            GPIO_PORT_2
+#define USER_BUTTON_PIN             GPIO_PIN_5
+#endif
+
 
 /****************************************************************************************/
 /* LED configuration                                                                    */

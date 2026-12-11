@@ -82,6 +82,9 @@ void GPIO_reservations(void)
     RESERVE_GPIO("EPD_CS ", GPIO_PORT_2, GPIO_PIN_1, PID_GPIO);
     RESERVE_GPIO("EPD_CLK", GPIO_PORT_0, GPIO_PIN_0, PID_GPIO);
     RESERVE_GPIO("EPD_SDI", GPIO_PORT_0, GPIO_PIN_6, PID_GPIO);
+#if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
+    RESERVE_GPIO("Button", USER_BUTTON_PORT, USER_BUTTON_PIN, PID_GPIO);
+#endif
 }
 
 #endif
@@ -104,6 +107,10 @@ void set_pad_functions(void)
 #if defined (CFG_PRINTF_UART2)
     // Configure UART2 TX Pad
     GPIO_ConfigurePin(UART2_TX_PORT, UART2_TX_PIN, OUTPUT, PID_UART2_TX, false);
+#endif
+
+#if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
+    GPIO_ConfigurePin(USER_BUTTON_PORT, USER_BUTTON_PIN, INPUT_PULLDOWN, PID_GPIO, false);
 #endif
 
     //GPIO_ConfigurePin(GPIO_LED_PORT, GPIO_LED_PIN, OUTPUT, PID_GPIO, false);

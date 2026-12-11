@@ -34,6 +34,9 @@
 #include "user_custs1_def.h"         // 自定义服务1定义
 #include "co_bt.h"                   // 蓝牙协议协议相关定义
 #include "hw_otpc.h"                 // OTP控制器硬件接口
+#include "user_periph_setup.h"
+#include "wkupct_quadec.h"
+#include "app_easy_msg_utils.h"
 
 #include "epd.h"                     // EPD电子纸屏幕驱动
 
@@ -72,6 +75,63 @@ const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
 
 extern int year,month; // 当前时间变量
 extern int second; // 当前秒数，用于计算到整分钟的剩余时间
+
+#if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
+/* POR_TIMER_REG survives DA14585/586 deep sleep, whose wakeup resets the MCU. */
+#define BUTTON_DEEP_SLEEP_MARKER (POR_TIMER_REG_RESET + 1)
+#define BUTTON_IRQ_MARKER        (POR_TIMER_REG_RESET + 2)
+static bool button_waiting_for_release __SECTION_ZERO("retention_mem_area0");
+
+static void button_arm(uint8_t polarity)
+{
+    wkupct_enable_irq(WKUPCT_PIN_SELECT(USER_BUTTON_PORT, USER_BUTTON_PIN),
+                      WKUPCT_PIN_POLARITY(USER_BUTTON_PORT, USER_BUTTON_PIN, polarity),
+                      1, 20);
+}
+
+static void button_message_cb(void)
+{
+    /* The SDK clears the message callback before invoking it. */
+    app_easy_wakeup_set(button_message_cb);
+    SetWord16(POR_TIMER_REG, POR_TIMER_REG_RESET);
+    printk("P2_5 button pressed\n");
+}
+
+static void button_irq_cb(void)
+{
+    if (!button_waiting_for_release)
+        SetWord16(POR_TIMER_REG, BUTTON_IRQ_MARKER);
+
+    if (GetBits16(SYS_STAT_REG, PER_IS_DOWN))
+        periph_init();
+
+    if (!button_waiting_for_release) {
+        button_waiting_for_release = true;
+        button_arm(WKUPCT_PIN_POLARITY_LOW);
+        /* A disconnected BLE stack can still be asleep when GPIO wakes the CPU. */
+        arch_ble_force_wakeup();
+        app_easy_wakeup();
+    } else {
+        button_waiting_for_release = false;
+        button_arm(WKUPCT_PIN_POLARITY_HIGH);
+    }
+}
+
+static void button_init(void)
+{
+    uint16_t boot_marker = GetWord16(POR_TIMER_REG);
+    SetWord16(POR_TIMER_REG, POR_TIMER_REG_RESET);
+
+    app_easy_wakeup_set(button_message_cb);
+    wkupct_register_callback(button_irq_cb);
+    button_waiting_for_release = GPIO_GetPinStatus(USER_BUTTON_PORT, USER_BUTTON_PIN);
+    button_arm(button_waiting_for_release ? WKUPCT_PIN_POLARITY_LOW : WKUPCT_PIN_POLARITY_HIGH);
+    if (boot_marker == BUTTON_DEEP_SLEEP_MARKER)
+        printk("Restart after deep sleep (wakeup/reset source not verified)\n");
+    else if (boot_marker == BUTTON_IRQ_MARKER)
+        printk("Restart after button IRQ (reset source not verified)\n");
+}
+#endif
 
 /*
  * 函数定义
@@ -179,6 +239,9 @@ extern int Region$$Table$$Base;
  */
 void user_app_init(void)
 {
+#if !defined (__DA14531__) && USER_BUTTON_WAKEUP_ENABLE
+    button_init();
+#endif
 	read_otp_value();  // 读取OTP数据，初始化广播名称
 
 	printk("\n\nuser_app_init! %s %08x\n", __TIME__, epd_version[2]);
@@ -343,6 +406,12 @@ static void sync_timeout_try_sleep(void)
     if (sync_timed_out && timeout_screen_done && !adv_state && app_connection_idx == -1) {
 #if defined (__DA14531__)
         arch_set_deep_sleep(PD_SYS_DOWN_RAM_OFF, PD_SYS_DOWN_RAM_OFF, PD_SYS_DOWN_RAM_OFF, false);
+#elif USER_BUTTON_WAKEUP_ENABLE
+        /* Deep sleep powers off RAM and restarts on a wakeup controller event. */
+        button_waiting_for_release = false;
+        button_arm(WKUPCT_PIN_POLARITY_HIGH);
+        SetWord16(POR_TIMER_REG, BUTTON_DEEP_SLEEP_MARKER);
+        arch_set_deep_sleep(true);
 #else
         arch_set_deep_sleep(false);
 #endif
