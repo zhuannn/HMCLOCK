@@ -493,6 +493,10 @@ static char *lday_str_hi[] = {"初", "十", "廿", "二", "三"};
 
 static int epd_wait_state;
 static timer_hnd epd_wait_hnd;
+static int epd_updating;
+static int pending_clock_flags = -1;
+static int pending_timeout_screen;
+static int timeout_screen_updating;
 
 typedef struct {
     char *name;
@@ -795,14 +799,27 @@ static void epd_wait_timer(void)
         epd_power(0);
         // 关闭硬件接口
         epd_hw_close();
-        // 设置系统进入扩展睡眠模式
-        arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
+        epd_updating = 0;
+        if (timeout_screen_updating) {
+            timeout_screen_updating = 0;
+            sync_timeout_display_complete();
+        } else if (pending_timeout_screen) {
+            pending_timeout_screen = 0;
+            sync_timeout_draw();
+        } else if (pending_clock_flags >= 0) {
+            int flags = pending_clock_flags;
+            pending_clock_flags = -1;
+            clock_draw(flags);
+        } else {
+            arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
+        }
     }
 }
 
 
 void QR_draw()
 {
+    epd_updating = 1;
 	// 此处添加QR码绘制逻辑
 	epd_hw_open();
 
@@ -829,8 +846,36 @@ void QR_draw()
 	epd_wait_hnd = app_easy_timer(40, epd_wait_timer);
 }
 
+void sync_timeout_draw(void)
+{
+    const int width = (scr_mode & 1) ? scr_h : scr_w;
+    const int height = (scr_mode & 1) ? scr_w : scr_h;
+    char line1[] = "Time sync timed out";
+    char line2[] = "Sleep mode";
+    if (epd_updating) {
+        pending_clock_flags = -1;
+        pending_timeout_screen = 1;
+        return;
+    }
+    epd_updating = 1;
+    timeout_screen_updating = 1;
+    epd_hw_open();
+    epd_update_mode(UPDATE_FULL);
+    memset(fb_bw, 0xff, scr_h * line_bytes);
+    memset(fb_rr, 0x00, scr_h * line_bytes);
+    select_font(0);
+    draw_text((width - text_width(line1)) / 2, (height - 30) / 2, line1, BLACK);
+    draw_text((width - text_width(line2)) / 2, (height - 30) / 2 + 16, line2, BLACK);
+    epd_init();
+    epd_screen_update();
+    epd_update();
+    arch_set_sleep_mode(ARCH_SLEEP_OFF);
+    epd_wait_hnd = app_easy_timer(40, epd_wait_timer);
+}
+
 void LB_draw()
 {
+    epd_updating = 1;
 	// 此处添加低电压码的绘制逻辑
 	epd_hw_open();
 
@@ -870,9 +915,12 @@ void clock_draw(int flags)
 	char tbuf[64];
 	LAYOUT *lt = &layouts[current_layout];
 
-	if(ota_state){
-		return;
-	}
+    if (ota_state) return;
+    if (epd_updating) {
+        pending_clock_flags = flags;
+        return;
+    }
+    epd_updating = 1;
 
 	epd_hw_open();
 
@@ -995,7 +1043,9 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
                                       ke_task_id_t const dest_id, 
                                       ke_task_id_t const src_id)
 {
+	if(param->length == 0) return;
 	if(param->value[0]==0x91){
+        if (param->length < 12 || !user_time_synced()) return;
 		// 设置时钟
 		clock_set((uint8_t*)param->value);
 		// 更新显示（带蓝牙图标，快速更新模式）
@@ -1005,7 +1055,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 	}else if(param->value[0]==0x90){
 		//修改24-12小时制
 		h24_format = !h24_format;
-		clock_draw(DRAW_BT|UPDATE_FAST);
+		if (time_synced) clock_draw(DRAW_BT|UPDATE_FAST);
 	}else if(param->value[0]==0x92){
 		int diff_sec;
 		diff_sec  = param->value[1];

@@ -27,6 +27,7 @@
 #include "rwip_config.h"             // 软件配置
 #include "gattc_task.h"              // GATT客户端任务相关定义
 #include "gap.h"                     // GAP层相关定义
+#include "arch_api.h"                // Sleep control
 #include "app_easy_timer.h"          // 应用层定时器功能
 #include "user_peripheral.h"         // 本文件接口声明
 #include "user_custs1_impl.h"        // 自定义服务1实现
@@ -51,6 +52,10 @@ int app_connection_idx                          __SECTION_ZERO("retention_mem_ar
 timer_hnd app_clock_timer_used                  __SECTION_ZERO("retention_mem_area0"); // 时钟定时器句柄，retention内存保存
 timer_hnd app_param_update_request_timer_used   __SECTION_ZERO("retention_mem_area0"); // 参数更新请求定时器句柄，retention内存保存
 
+int time_synced = 0;
+static int sync_timed_out = 0;
+static int timeout_screen_done = 0;
+static timer_hnd sync_timer;
 int adv_state = 0;                          // 广播状态：0-未广播，1-正在广播
 static int otp_btaddr[2];                      // 从OTP读取的蓝牙地址
 static int otp_boot;                           // 从OTP读取的启动相关数据
@@ -186,6 +191,10 @@ void user_app_init(void)
 
 	first_timer_trigger = 0; // 初始化第一次触发标志
 
+	time_synced = 0;
+	sync_timed_out = 0;
+	timeout_screen_done = 0;
+	sync_timer = EASY_TIMER_INVALID_TIMER;
 	adv_state = 0; // 初始化为未广播状态
 	fspi_config(0x00030605); // 配置FSPI接口
 
@@ -272,14 +281,6 @@ static void app_clock_timer_cb(void)
 		clock_push();
 	}
 	
-    //未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
-        user_app_adv_start();//持续开启广播
-        return;
-    }
-
     // 如果是快速更新，更新ADC数据,若电量不足则不继续执行任务
 	if(flags==4){
 		adc1_update();
@@ -319,7 +320,8 @@ static void app_clock_timer_cb(void)
  */
 void app_clock_timer_restart(void)
 {
-	app_easy_timer_cancel(app_clock_timer_used); // 取消当前定时器
+	if (app_clock_timer_used != EASY_TIMER_INVALID_TIMER)
+		app_easy_timer_cancel(app_clock_timer_used); // 取消当前定时器
 	
 	// 计算到下一个整分钟的剩余秒数
 	int remaining_seconds = (second == 0) ? 60 : (60 - second);
@@ -334,6 +336,53 @@ void app_clock_timer_restart(void)
 	app_clock_timer_used = app_easy_timer(remaining_seconds*100, app_clock_timer_cb);
 }
 
+
+/* Deep sleep only after the radio has stopped and the e-paper is powered down. */
+static void sync_timeout_try_sleep(void)
+{
+    if (sync_timed_out && timeout_screen_done && !adv_state && app_connection_idx == -1) {
+#if defined (__DA14531__)
+        arch_set_deep_sleep(PD_SYS_DOWN_RAM_OFF, PD_SYS_DOWN_RAM_OFF, PD_SYS_DOWN_RAM_OFF, false);
+#else
+        arch_set_deep_sleep(false);
+#endif
+    }
+}
+
+void sync_timeout_display_complete(void)
+{
+    timeout_screen_done = 1;
+    sync_timeout_try_sleep();
+}
+
+int user_time_synced(void)
+{
+    if (sync_timed_out) return 0;
+    time_synced = 1;
+    if (sync_timer != EASY_TIMER_INVALID_TIMER) {
+        app_easy_timer_cancel(sync_timer);
+        sync_timer = EASY_TIMER_INVALID_TIMER;
+    }
+    return 1;
+}
+
+static void sync_timeout_cb(void)
+{
+    sync_timer = EASY_TIMER_INVALID_TIMER;
+    if (time_synced) return;
+    sync_timed_out = 1;
+    printk("Time sync timed out; entering sleep\n");
+    if (app_param_update_request_timer_used != EASY_TIMER_INVALID_TIMER) {
+        app_easy_timer_cancel(app_param_update_request_timer_used);
+        app_param_update_request_timer_used = EASY_TIMER_INVALID_TIMER;
+    }
+    if (app_connection_idx != -1)
+        app_easy_gap_disconnect(app_connection_idx);
+    else if (adv_state)
+        app_easy_gap_advertise_stop();
+    sync_timeout_draw();
+    sync_timeout_try_sleep();
+}
 
 /**
  ****************************************************************************************
@@ -355,11 +404,10 @@ void user_app_on_db_init_complete( void )
 
 	// 绘制时钟（带蓝牙图标+全量更新）并启动广播
 	//clock_draw(DRAW_BT|UPDATE_FULL);
+	// Start the two-minute first-sync window; the clock starts on sync.
+	sync_timer = app_easy_timer(12000, sync_timeout_cb);
 	QR_draw();
 	user_app_adv_start();
-
-	// 启动时钟定时器，对齐到整分钟
-	app_clock_timer_restart();
 }
 
 
@@ -374,7 +422,7 @@ void user_app_adv_start(void)
 	u8 vbuf[4]; // 版本信息AD结构缓冲区
 
 	// 如果已在广播状态，直接返回
-	if(adv_state)
+	if(adv_state || sync_timed_out || app_connection_idx != -1)
 		return;
 	adv_state = 1; // 标记为正在广播
 
@@ -391,7 +439,10 @@ void user_app_adv_start(void)
 	app_add_ad_struct(cmd, vbuf, vbuf[0]+1, 1);
 
 	// 启动带超时的无向广播
-	app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
+	if (!time_synced)
+		app_easy_gap_undirected_advertise_start();
+	else
+		app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
 	printk("\nuser_app_adv_start! %s\n", adv_name+2);
 }
 
@@ -412,6 +463,12 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
     if (app_env[connection_idx].conidx != GAP_INVALID_CONIDX)
     {
         app_connection_idx = connection_idx; // 更新连接索引
+        adv_state = 0;
+        if (sync_timed_out) {
+            default_app_on_connection(connection_idx, param);
+            app_easy_gap_disconnect(connection_idx);
+            return;
+        }
 
 		// 打印连接参数
 		printk("  interval: %d\n", param->con_interval);
@@ -447,17 +504,15 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
 void user_app_adv_undirect_complete(uint8_t status)
 {
 	printk("user_app_adv_undirect_complete: %02x\n", status);
-	// 状态非0表示异常结束，更新广播状态并刷新屏幕
-	if(status!=0){
-		adv_state = 0;
-		//未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
+    if (status != 0) {
+        adv_state = 0;
+        if (sync_timed_out)
+            sync_timeout_try_sleep();
+        else if (!time_synced && app_connection_idx == -1)
+            user_app_adv_start();
+        else if (time_synced)
+            clock_draw(UPDATE_FLY);
     }
-		else
-		clock_draw(UPDATE_FLY);
-	}
 }
 
 
@@ -482,19 +537,13 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
 	app_connection_idx = -1; // 重置连接索引为无效值
 	adv_state = 0; // 标记为未广播
 
-	// 非远程用户主动断开时，重启广播；否则仅刷新屏幕
-	if(param->reason!=CO_ERROR_REMOTE_USER_TERM_CON){
-		user_app_adv_start();
-	}else{
-		    //未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
+    if (sync_timed_out) {
+        sync_timeout_try_sleep();
+    } else if (!time_synced || param->reason != CO_ERROR_REMOTE_USER_TERM_CON) {
+        user_app_adv_start();
+    } else {
+        clock_draw(UPDATE_FLY);
     }
-		else
-		clock_draw(UPDATE_FLY);
-	}
-
 }
 
 

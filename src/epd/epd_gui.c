@@ -241,6 +241,16 @@ static int utf8_to_ucs(char **ustr)
 }
 
 
+int text_width(const char *str)
+{
+    int width = 0;
+    while (*str) {
+        const u8 *glyph = find_font(current_font, (unsigned char)*str++);
+        if (glyph) width += glyph[0];
+    }
+    return width;
+}
+
 void draw_text(int x, int y, char *str, int color)
 {
 	int ch;
